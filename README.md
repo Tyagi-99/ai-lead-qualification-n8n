@@ -1,6 +1,6 @@
 # AI Lead Qualification System
 
-> **Status: active build (in progress).** This repository currently contains the project scaffold, local development setup, the evaluation dataset validation layer, a 50-case labelled evaluation dataset, and a deterministic rule-based baseline scorer. The n8n workflow, OpenAI scoring step, CRM sync and WhatsApp alerts are **not finished yet** and will be added as the build progresses. No accuracy figure is claimed for the AI scoring step until it has actually been run.
+> **Status: active build (in progress).** This repository currently contains the local n8n/Postgres Docker Compose setup, an importable n8n workflow export (`workflows/lead-qualification.json`), the evaluation dataset validation layer, a 50-case labelled evaluation dataset, a deterministic rule-based baseline scorer, and the stdlib OpenAI scoring client (`src/openai_client.py`) with retry/backoff and rule fallback. End-to-end live HubSpot/WhatsApp integration tests and a held-out AI evaluation run are still in progress; no accuracy figure is claimed for the AI scoring step until it has actually been run.
 
 An n8n-based automation that captures website enquiries, scores and classifies them with AI, creates or updates contacts and deals in HubSpot, and sends WhatsApp alerts and follow-ups, with a log of every run.
 
@@ -70,7 +70,11 @@ python -m eval.run_baseline          # readable report
 python -m eval.run_baseline --json   # machine-readable
 ```
 
-Baseline result on the 50 labelled cases (measured 2026-12-19): **50/50 correct**. The rules were developed while looking at this same dataset, so this is a development-set result for the baseline only. It is **not** a result for the OpenAI scoring step, which has not been built or evaluated yet. A held-out set will be needed before comparing the AI step with this baseline.
+Baseline result on the 50 labelled cases (measured 2026-12-19): **50/50 correct**. The rules were developed while looking at this same dataset, so this is a development-set result for the baseline only. It is **not** a result for the OpenAI scoring step, which has not been evaluated against a live model yet. A held-out set will be needed before comparing the AI step with this baseline.
+
+### OpenAI scoring client
+
+[`src/openai_client.py`](src/openai_client.py) calls OpenAI `/v1/chat/completions` using only the Python standard library (`urllib.request`) with `response_format: json_object`, `temperature: 0`, exponential backoff on transient HTTP 429/5xx or network errors (honoring `Retry-After`), and automatic fallback to `src/scorer.py` via `qualify_with_openai()`.
 
 ## Local Setup
 

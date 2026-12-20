@@ -1,0 +1,449 @@
+{
+  "name": "AI Lead Qualification System",
+  "active": false,
+  "nodes": [
+    {
+      "id": "webhook-enquiry",
+      "name": "Enquiry Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-enquiry",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "validate-normalize",
+      "name": "Validate & Normalize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const headers = $json.headers || {};\nconst expectedSecret = $env.WEBHOOK_SECRET || '';\nconst providedSecret = headers['x-webhook-secret'] || headers['X-Webhook-Secret'] || '';\nif (expectedSecret && providedSecret !== expectedSecret) {\n  return { json: { valid: false, statusCode: 401, error: 'Invalid webhook secret' } };\n}\nconst body = $json.body && typeof $json.body === 'object' ? $json.body : $json;\nconst name = String(body.name || '').trim();\nconst email = String(body.email || '').trim().toLowerCase();\nconst message = String(body.message || '').trim();\nconst company = String(body.company || '').trim();\nconst country = String(body.country || '').trim();\nconst source = String(body.source || 'website').trim();\nconst emailOk = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email);\nif (!name || !emailOk || !message) {\n  return { json: { valid: false, statusCode: 400, error: 'Missing required fields: name, valid email, and message' } };\n}\nconst runId = 'run_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);\nreturn {\n  json: {\n    valid: true,\n    run_id: runId,\n    received_at: new Date().toISOString(),\n    enquiry: { name, email, company, country, source, message },\n  },\n};"
+      }
+    },
+    {
+      "id": "if-valid",
+      "name": "Is Valid Enquiry",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        680,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-valid",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "respond-invalid",
+      "name": "Respond Invalid",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        920,
+        480
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error: $json.error }) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode || 400 }}"
+        }
+      }
+    },
+    {
+      "id": "openai-score",
+      "name": "OpenAI Lead Scoring",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        920,
+        220
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "continueOnFail": true,
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $env.OPENAI_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.OPENAI_MODEL || 'gpt-4o-mini', temperature: 0, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: 'Classify the website enquiry into exactly one label: hot, warm, cold, or spam. Reply with JSON only: {\"label\": \"hot|warm|cold|spam\", \"reason\": \"one short sentence\"}.' }, { role: 'user', content: 'Classify this enquiry:\\n' + JSON.stringify($json.enquiry) }] }) }}",
+        "options": {
+          "timeout": 20000
+        }
+      }
+    },
+    {
+      "id": "parse-guard",
+      "name": "Parse & Guard",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1160,
+        220
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const allowed = new Set(['hot', 'warm', 'cold', 'spam']);\nconst upstream = $('Validate & Normalize').item.json;\nconst raw = $json?.choices?.[0]?.message?.content;\nlet parsed = null;\nif (typeof raw === 'string') {\n  try { parsed = JSON.parse(raw); } catch { parsed = null; }\n}\nconst label = typeof parsed?.label === 'string' ? parsed.label.trim().toLowerCase() : '';\nif (!allowed.has(label)) {\n  return {\n    json: {\n      ...upstream,\n      classification_ok: false,\n      label: 'error',\n      reason: $json.error?.message || 'Invalid or missing model JSON output',\n    },\n  };\n}\nreturn {\n  json: {\n    ...upstream,\n    classification_ok: true,\n    label,\n    reason: typeof parsed.reason === 'string' ? parsed.reason.trim() : '',\n  },\n};"
+      }
+    },
+    {
+      "id": "switch-label",
+      "name": "Switch on Label",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1400,
+        220
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "outputKey": "qualified",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "is-hot",
+                    "leftValue": "={{ $json.label }}",
+                    "rightValue": "hot",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  },
+                  {
+                    "id": "is-warm",
+                    "leftValue": "={{ $json.label }}",
+                    "rightValue": "warm",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  },
+                  {
+                    "id": "is-cold",
+                    "leftValue": "={{ $json.label }}",
+                    "rightValue": "cold",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "or"
+              }
+            },
+            {
+              "outputKey": "spam",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "is-spam",
+                    "leftValue": "={{ $json.label }}",
+                    "rightValue": "spam",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      }
+    },
+    {
+      "id": "hubspot-upsert",
+      "name": "HubSpot Upsert Contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1660,
+        120
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $env.HUBSPOT_ACCESS_TOKEN }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { email: $json.enquiry.email, firstname: $json.enquiry.name, company: $json.enquiry.company, lead_qualification_label: $json.label, lead_qualification_reason: $json.reason } }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      }
+    },
+    {
+      "id": "whatsapp-alert",
+      "name": "WhatsApp Sales Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1900,
+        120
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://graph.facebook.com/v20.0/' + $env.WHATSAPP_PHONE_NUMBER_ID + '/messages' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $env.WHATSAPP_ACCESS_TOKEN }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: 'whatsapp', to: $env.WHATSAPP_ALERT_RECIPIENT, type: 'text', text: { body: '[' + $('Parse & Guard').item.json.label.toUpperCase() + ' LEAD] ' + $('Parse & Guard').item.json.enquiry.name + ' (' + $('Parse & Guard').item.json.enquiry.email + '): ' + $('Parse & Guard').item.json.reason } }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      }
+    },
+    {
+      "id": "run-log",
+      "name": "Format Run Log",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2140,
+        220
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const guarded = $('Parse & Guard').item.json;\nreturn {\n  json: {\n    ok: guarded.classification_ok,\n    run_id: guarded.run_id,\n    received_at: guarded.received_at,\n    completed_at: new Date().toISOString(),\n    label: guarded.label,\n    reason: guarded.reason,\n    email: guarded.enquiry?.email || null,\n  },\n};"
+      }
+    },
+    {
+      "id": "respond-ok",
+      "name": "Respond Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2380,
+        220
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": "={{ $json.ok ? 200 : 502 }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Enquiry Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Normalize": {
+      "main": [
+        [
+          {
+            "node": "Is Valid Enquiry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Valid Enquiry": {
+      "main": [
+        [
+          {
+            "node": "OpenAI Lead Scoring",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Invalid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Lead Scoring": {
+      "main": [
+        [
+          {
+            "node": "Parse & Guard",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Guard": {
+      "main": [
+        [
+          {
+            "node": "Switch on Label",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch on Label": {
+      "main": [
+        [
+          {
+            "node": "HubSpot Upsert Contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Run Log",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Run Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot Upsert Contact": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Sales Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WhatsApp Sales Alert": {
+      "main": [
+        [
+          {
+            "node": "Format Run Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Run Log": {
+      "main": [
+        [
+          {
+            "node": "Respond Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
