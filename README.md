@@ -1,6 +1,6 @@
 # AI Lead Qualification System
 
-> **Status: active build (in progress).** This repository currently contains the local n8n/Postgres Docker Compose setup, an importable n8n workflow export (`workflows/lead-qualification.json`), the evaluation dataset validation layer, a 50-case labelled evaluation dataset, a deterministic rule-based baseline scorer, and the stdlib OpenAI scoring client (`src/openai_client.py`) with retry/backoff and rule fallback. End-to-end live HubSpot/WhatsApp integration tests and a held-out AI evaluation run are still in progress; no accuracy figure is claimed for the AI scoring step until it has actually been run.
+> **Status: active build (in progress).** This repository currently contains the local n8n/Postgres Docker Compose setup, an importable n8n workflow export (`workflows/lead-qualification.json`), the evaluation dataset validation layer, a 50-case labelled evaluation dataset, a deterministic rule-based baseline scorer, the stdlib OpenAI scoring client (`src/openai_client.py`), the HubSpot CRM v3 client (`src/hubspot_client.py`), the WhatsApp Business Cloud API client (`src/whatsapp_client.py`), and the JSONL run logger and pipeline orchestrator (`src/run_log.py`). End-to-end live HubSpot/WhatsApp credentials testing and a held-out AI evaluation run are still in progress; no accuracy figure is claimed for the AI scoring step until it has actually been run.
 
 An n8n-based automation that captures website enquiries, scores and classifies them with AI, creates or updates contacts and deals in HubSpot, and sends WhatsApp alerts and follow-ups, with a log of every run.
 
@@ -75,6 +75,15 @@ Baseline result on the 50 labelled cases (measured 2026-12-19): **50/50 correct*
 ### OpenAI scoring client
 
 [`src/openai_client.py`](src/openai_client.py) calls OpenAI `/v1/chat/completions` using only the Python standard library (`urllib.request`) with `response_format: json_object`, `temperature: 0`, exponential backoff on transient HTTP 429/5xx or network errors (honoring `Retry-After`), and automatic fallback to `src/scorer.py` via `qualify_with_openai()`.
+
+### HubSpot CRM & WhatsApp Business API clients
+
+- [`src/hubspot_client.py`](src/hubspot_client.py): stdlib HubSpot CRM v3 client (`upsert_contact`, `create_deal_for_contact`, `sync_qualified_lead`) with retry/backoff and `Retry-After` handling. Skips `spam`, upserts contacts for `cold`/`warm`/`hot`, and creates an associated deal for `hot` and `warm` leads.
+- [`src/whatsapp_client.py`](src/whatsapp_client.py): stdlib Meta WhatsApp Business Cloud API client (`send_text_message`, `notify_lead`) with phone normalization, retry/backoff, sales alerts for `hot`/`warm` leads, and optional enquirer follow-ups.
+
+### Run logger & pipeline orchestrator
+
+- [`src/run_log.py`](src/run_log.py): `process_enquiry()` chains scoring, HubSpot CRM sync, WhatsApp notifications, and append-only JSONL logging (`JsonlRunLogger`). Emails are stored masked/hashed (no raw tokens or unmasked emails in logs), and downstream integration failures record a `partial` run and invoke `on_error_alert`.
 
 ## Local Setup
 
