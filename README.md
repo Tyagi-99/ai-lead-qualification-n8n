@@ -1,6 +1,6 @@
 # AI Lead Qualification System
 
-> **Status: active build (in progress).** This repository currently contains the local n8n/Postgres Docker Compose setup, an importable n8n workflow export (`workflows/lead-qualification.json`), the evaluation dataset validation layer, a 50-case labelled evaluation dataset, a deterministic rule-based baseline scorer, the stdlib OpenAI scoring client (`src/openai_client.py`), the HubSpot CRM v3 client (`src/hubspot_client.py`), the WhatsApp Business Cloud API client (`src/whatsapp_client.py`), and the JSONL run logger and pipeline orchestrator (`src/run_log.py`). End-to-end live HubSpot/WhatsApp credentials testing and a held-out AI evaluation run are still in progress; no accuracy figure is claimed for the AI scoring step until it has actually been run.
+> **Status: active build (in progress).** This repository currently contains the local n8n/Postgres Docker Compose setup, an importable n8n workflow export (`workflows/lead-qualification.json`), the evaluation dataset validation layer, a 50-case labelled evaluation dataset, a deterministic rule-based baseline scorer, the stdlib OpenAI scoring client (`src/openai_client.py`), the HubSpot CRM v3 client (`src/hubspot_client.py`), the WhatsApp Business Cloud API client (`src/whatsapp_client.py`), the JSONL run logger and pipeline orchestrator (`src/run_log.py`), a 30-case held-out evaluation dataset (`eval/data/heldout_cases.jsonl`), the evaluation runner CLI (`eval/run_eval.py`), and a stdlib webhook receiver with signature verification and idempotency (`src/webhook_handler.py`). End-to-end live HubSpot/WhatsApp credentials testing and a live OpenAI evaluation run are still in progress; no accuracy figure is claimed for the AI scoring step until it has actually been run.
 
 An n8n-based automation that captures website enquiries, scores and classifies them with AI, creates or updates contacts and deals in HubSpot, and sends WhatsApp alerts and follow-ups, with a log of every run.
 
@@ -54,6 +54,10 @@ python -m eval.schema path/to/cases.jsonl
 python -m eval.schema eval/data/cases.jsonl 50
 ```
 
+### Held-out dataset
+
+[`eval/data/heldout_cases.jsonl`](eval/data/heldout_cases.jsonl) contains 30 harder synthetic enquiries (8 hot, 8 warm, 7 cold, 7 spam) that were written after the baseline rules and are not used to tune them. It includes Gulf/UAE/KSA/India enquiries, polite low-budget enquiries, urgent short messages and subtle SEO / link-placement spam. IDs use the `heldout-` prefix, all emails are `@example.com`, and [`eval/test_heldout_dataset.py`](eval/test_heldout_dataset.py) checks schema validity, class balance, zero overlap with `cases.jsonl`, and that no real email domains or phone numbers are present.
+
 ### Rule-based baseline scorer
 
 [`src/scorer.py`](src/scorer.py) classifies an enquiry as hot / warm / cold / spam with explainable keyword rules and returns the reasons behind each label. It serves as a reproducible baseline for the AI step and as a fallback when the AI step is unavailable or returns invalid output.
@@ -70,7 +74,25 @@ python -m eval.run_baseline          # readable report
 python -m eval.run_baseline --json   # machine-readable
 ```
 
-Baseline result on the 50 labelled cases (measured 2026-12-19): **50/50 correct**. The rules were developed while looking at this same dataset, so this is a development-set result for the baseline only. It is **not** a result for the OpenAI scoring step, which has not been evaluated against a live model yet. A held-out set will be needed before comparing the AI step with this baseline.
+Baseline result on the 50 labelled cases (measured 2026-12-19): **50/50 correct**. The rules were developed while looking at this same dataset, so this is a development-set result for the baseline only. It is **not** a result for the OpenAI scoring step, which has not been evaluated against a live model yet. See the held-out results below for a baseline measurement on unseen cases.
+
+### Evaluation runner
+
+[`eval/run_eval.py`](eval/run_eval.py) evaluates any labelled JSONL dataset and reports overall accuracy, per-class precision/recall/F1, the confusion matrix and every misclassified case.
+
+```bash
+python -m eval.run_eval                                   # baseline on eval/data/cases.jsonl
+python -m eval.run_eval --dataset eval/data/heldout_cases.jsonl --format markdown
+python -m eval.run_eval --dataset eval/data/heldout_cases.jsonl --mode compare --format json
+```
+
+- `--dataset`: JSONL path (default `eval/data/cases.jsonl`)
+- `--mode baseline|openai|compare`: `openai` calls the live OpenAI scoring step and requires `OPENAI_API_KEY`; `compare` runs both side by side
+- `--format text|markdown|json`
+
+In OpenAI mode, cases that were scored by the rule fallback (API or parse failure) are counted and shown as a warning, so a fallback-heavy run is not mistaken for a live model result.
+
+**Held-out baseline result (measured 2026-12-23):** the rule-based baseline scored **18/30 correct (accuracy 0.600)** on `eval/data/heldout_cases.jsonl`, versus 50/50 on the development set. Per-class recall was hot 5/8, warm 6/8, cold 7/7 and spam 0/7: the subtle spam messages do not contain the keywords the rules look for, and three hot enquiries phrased without the usual budget/quote keywords were labelled warm. This is a rule-based baseline measurement only. **The OpenAI scoring step has not been evaluated on the held-out set yet**, because that requires a live run with `OPENAI_API_KEY`.
 
 ### OpenAI scoring client
 
@@ -84,6 +106,23 @@ Baseline result on the 50 labelled cases (measured 2026-12-19): **50/50 correct*
 ### Run logger & pipeline orchestrator
 
 - [`src/run_log.py`](src/run_log.py): `process_enquiry()` chains scoring, HubSpot CRM sync, WhatsApp notifications, and append-only JSONL logging (`JsonlRunLogger`). Emails are stored masked/hashed (no raw tokens or unmasked emails in logs), and downstream integration failures record a `partial` run and invoke `on_error_alert`.
+
+### Webhook receiver
+
+[`src/webhook_handler.py`](src/webhook_handler.py) is a stdlib HTTP receiver for website enquiry submissions that feeds `process_enquiry()` in `src/run_log.py`.
+
+- **Authentication (optional):** set `WEBHOOK_SECRET` to require either an HMAC-SHA256 signature of the raw body in `X-Webhook-Signature` (hex, optional `sha256=` prefix, checked with `hmac.compare_digest`), or the shared secret in `X-Webhook-Secret` / `Authorization: Bearer <secret>`. With `require_signature=True` only the HMAC signature is accepted. Failures return 401.
+- **Parsing & validation:** accepts a flat enquiry object or `{"enquiry": {...}}`, validates it against the enquiry schema in `eval/schema.py`, and defaults `source` to `website`. Malformed JSON or invalid enquiries return 400; other methods return 405.
+- **Idempotency:** uses the `Idempotency-Key` header, or a hash of the enquiry content when the header is absent. A repeated delivery of a finished enquiry returns 200 with `"duplicate": true, "skipped": true` without running the pipeline again, so retries do not double-create HubSpot deals or double-send WhatsApp alerts. A duplicate that arrives while the first is still processing returns 409. If the pipeline raises, the receiver returns 500 and releases the key so the sender's retry is processed. The store is in memory by default, or persisted to the JSON file in `WEBHOOK_IDEMPOTENCY_FILE`.
+- **Responses:** 200 `{"ok": true, "run_id": ..., "status": ..., "label": ...}`; a run whose HubSpot/WhatsApp step failed is still 200 with `"status": "partial"`.
+
+Run it locally:
+
+```bash
+WEBHOOK_SECRET=change_me python -m src.webhook_handler   # listens on 127.0.0.1:8080/webhook/enquiry
+```
+
+`make_wsgi_app()` exposes the same handler as a WSGI application. The in-memory store is per process, so multi-process deployments should use the file-backed store or move idempotency to shared storage.
 
 ## Local Setup
 
