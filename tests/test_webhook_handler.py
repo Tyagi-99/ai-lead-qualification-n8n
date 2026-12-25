@@ -350,3 +350,46 @@ def test_wsgi_app():
     payload = b"".join(app(environ, start_response))
     assert captured["status"] == "200 OK"
     assert json.loads(payload)["ok"] is True
+
+
+# --- healthz, DLQ, and env wiring --------------------------------------------
+
+
+def test_healthz_endpoint_does_not_require_auth():
+    handler = WebhookHandler(secret=SECRET, require_signature=True, pipeline=FakePipeline())
+    resp = handler.handle("GET", "/healthz", {}, b"")
+    assert resp.status == 200
+    assert resp.body == {"ok": True, "service": "lead-qualification-webhook"}
+
+    bad = handler.handle("POST", "/healthz", {}, b"")
+    assert bad.status == 405
+    assert bad.headers["Allow"] == "GET"
+
+
+def test_partial_run_enqueues_to_dlq(tmp_path):
+    from src.dlq import DeadLetterQueue
+
+    dlq = DeadLetterQueue(tmp_path / "dlq.jsonl")
+    partial_pipeline = lambda enquiry, **kw: make_record(status="partial")
+    handler = WebhookHandler(pipeline=partial_pipeline, dlq=dlq)
+    resp = post(handler)
+    assert resp.status == 200
+    assert resp.body["status"] == "partial"
+    pending = dlq.list_pending()
+    assert len(pending) == 1
+    assert pending[0].enquiry["email"] == VALID["email"].lower()
+
+
+def test_from_env_wires_dlq_run_log_and_alerts(tmp_path):
+    handler = WebhookHandler.from_env({
+        "WEBHOOK_SECRET": "env-secret",
+        "WEBHOOK_IDEMPOTENCY_FILE": str(tmp_path / "idem.json"),
+        "DLQ_PATH": str(tmp_path / "dlq.jsonl"),
+        "RUN_LOG_PATH": str(tmp_path / "runs.jsonl"),
+        "ALERT_WEBHOOK_URL": "https://hooks.example.com/alerts",
+        "ALERT_WEBHOOK_FORMAT": "slack",
+    })
+    assert handler.secret == "env-secret"
+    assert handler.dlq is not None
+    assert "run_logger" in handler.pipeline_kwargs
+    assert "on_error_alert" in handler.pipeline_kwargs

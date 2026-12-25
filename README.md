@@ -137,6 +137,32 @@ docker compose up -d
 
 Open n8n at http://localhost:5678.
 
+
+## Error Alerts & Dead-Letter Queue (DLQ)
+
+- **Error alert dispatcher (`src/alerts.py`):** formats `partial` / failed `RunRecord`s for Slack, Discord, or generic JSON webhooks (with optional `X-Alert-Signature` HMAC-SHA256 signing and exponential backoff retries). Only `masked_email` and `run_id` are sent — never raw lead emails.
+- **Dead-letter queue & replay CLI (`src/dlq.py`):** persists failed/partial enquiries to JSONL so operators can inspect and replay them once HubSpot, WhatsApp, or OpenAI recovers:
+
+```bash
+# Inspect DLQ and run-log summary
+python -m src.dlq status --dlq data/dlq.jsonl --run-log data/runs.jsonl
+
+# Preview pending replays (dry-run by default)
+python -m src.dlq replay --dlq data/dlq.jsonl
+
+# Execute replays and append results to the run log
+python -m src.dlq replay --dlq data/dlq.jsonl --run-log data/runs.jsonl --apply
+```
+
+## Dockerized Webhook Receiver
+
+The `webhook` service in `docker-compose.yml` builds `Dockerfile` (stdlib Python 3.12-slim, non-root user, `GET /healthz` healthcheck) alongside `n8n` and `postgres`.
+
+```bash
+docker compose up -d --build
+curl -s http://localhost:8080/healthz
+```
+
 ## Running Tests
 
 ```bash

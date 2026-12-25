@@ -32,12 +32,15 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from eval.schema import Enquiry, validate_enquiry
-from src.run_log import RunRecord, process_enquiry
+from src.alerts import AlertConfig, build_error_alert_callback
+from src.dlq import DeadLetterQueue
+from src.run_log import JsonlRunLogger, RunRecord, process_enquiry
 
 SIGNATURE_HEADER = "x-webhook-signature"
 SECRET_HEADER = "x-webhook-secret"
 IDEMPOTENCY_HEADER = "idempotency-key"
 DEFAULT_PATH = "/webhook/enquiry"
+HEALTH_PATH = "/healthz"
 MAX_BODY_BYTES = 64 * 1024
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
 
@@ -141,6 +144,7 @@ class WebhookHandler:
         pipeline: Callable[..., RunRecord] = process_enquiry,
         pipeline_kwargs: Mapping[str, Any] | None = None,
         idempotency_store: IdempotencyStore | None = None,
+        dlq: DeadLetterQueue | None = None,
         path: str = DEFAULT_PATH,
     ) -> None:
         self.secret = secret.strip() if secret and secret.strip() else None
@@ -148,6 +152,7 @@ class WebhookHandler:
         self.pipeline = pipeline
         self.pipeline_kwargs = dict(pipeline_kwargs or {})
         self.store = idempotency_store if idempotency_store is not None else IdempotencyStore()
+        self.dlq = dlq
         self.path = path
 
     @classmethod
@@ -155,6 +160,23 @@ class WebhookHandler:
         source = os.environ if env is None else env
         store_path = (source.get("WEBHOOK_IDEMPOTENCY_FILE") or "").strip() or None
         kwargs.setdefault("idempotency_store", IdempotencyStore(store_path))
+
+        dlq_path = (source.get("DLQ_PATH") or "").strip() or None
+        if dlq_path and "dlq" not in kwargs:
+            kwargs["dlq"] = DeadLetterQueue(dlq_path)
+
+        pipeline_kwargs = dict(kwargs.get("pipeline_kwargs") or {})
+        run_log_path = (source.get("RUN_LOG_PATH") or "").strip() or None
+        if run_log_path and "run_logger" not in pipeline_kwargs:
+            pipeline_kwargs["run_logger"] = JsonlRunLogger(run_log_path)
+
+        alert_cfg = AlertConfig.from_env(source)
+        if alert_cfg is not None and "on_error_alert" not in pipeline_kwargs:
+            pipeline_kwargs["on_error_alert"] = build_error_alert_callback(alert_cfg)
+
+        if pipeline_kwargs:
+            kwargs["pipeline_kwargs"] = pipeline_kwargs
+
         return cls(secret=source.get("WEBHOOK_SECRET"), **kwargs)
 
     # --- authentication -------------------------------------------------
@@ -252,6 +274,10 @@ class WebhookHandler:
         body: bytes = b"",
     ) -> WebhookResponse:
         route = path.split("?", 1)[0].rstrip("/") or "/"
+        if route == HEALTH_PATH:
+            if method.upper() != "GET":
+                return WebhookResponse(405, {"ok": False, "error": "Method not allowed"}, {"Allow": "GET"})
+            return WebhookResponse(200, {"ok": True, "service": "lead-qualification-webhook"})
         if route != (self.path.rstrip("/") or "/"):
             return _error(404, "Not found")
         if method.upper() != "POST":
@@ -285,6 +311,9 @@ class WebhookHandler:
         except Exception as exc:  # noqa: BLE001 - any pipeline crash becomes a 500
             self.store.release(key)
             return _error(500, "Pipeline failed", [type(exc).__name__])
+
+        if record.status != "ok" and self.dlq is not None:
+            self.dlq.enqueue(enquiry, record)
 
         response = {
             "ok": True,

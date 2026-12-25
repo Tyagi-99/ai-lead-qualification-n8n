@@ -39,6 +39,31 @@ services:
       - n8n_data:/home/node/.n8n
       - ./workflows:/workflows
 
+  webhook:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${WEBHOOK_PORT:-8080}:8080"
+    environment:
+      WEBHOOK_HOST: 0.0.0.0
+      WEBHOOK_PORT: 8080
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      WEBHOOK_IDEMPOTENCY_FILE: /app/data/idempotency.json
+      RUN_LOG_PATH: /app/data/runs.jsonl
+      DLQ_PATH: /app/data/dlq.jsonl
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_WEBHOOK_FORMAT: ${ALERT_WEBHOOK_FORMAT:-json}
+      ALERT_WEBHOOK_SECRET: ${ALERT_WEBHOOK_SECRET:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      HUBSPOT_ACCESS_TOKEN: ${HUBSPOT_ACCESS_TOKEN:-}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_ALERT_RECIPIENT: ${WHATSAPP_ALERT_RECIPIENT:-}
+    volumes:
+      - webhook_data:/app/data
+
 volumes:
   postgres_data:
   n8n_data:
+  webhook_data:
